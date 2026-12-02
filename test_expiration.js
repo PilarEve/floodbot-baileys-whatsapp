@@ -85,6 +85,16 @@ const {
     clearAdvisorSession,
     handleAdvisorOutgoingMessage,
     connectToWhatsApp,
+    resolveWhatsAppVersion,
+    isValidWaVersion,
+    getReconnectDelayMs,
+    scheduleReconnect,
+    resetReconnectState,
+    clearReconnectTimer,
+    WA_VERSION_FETCH_TIMEOUT_MS,
+    RECONNECT_BACKOFF_DELAYS_MS,
+    MAX_CONSECUTIVE_405_ATTEMPTS,
+    getReconnectState,
     getIsConnecting,
     setIsConnecting,
     getReconnectTimeout
@@ -2328,11 +2338,229 @@ async function runTests() {
         console.log('  ✅ Test 61 aprobado: Reporte y fotografía preservados al cerrar asesor.\n')
         passedTests++
 
+        // Helper para construir un socket mock sin conexión real a WhatsApp
+        const createMockBaileysEnv = (customFetchVersion, customScheduler = null) => {
+            const listeners = {}
+            let capturedConfig = null
+            const mockSocket = {
+                user: { id: '595980000000:0@s.whatsapp.net' },
+                ws: { close: () => { } },
+                end: () => { },
+                ev: {
+                    on: (event, cb) => { listeners[event] = cb },
+                    emit: async (event, payload) => {
+                        if (listeners[event]) await listeners[event](payload)
+                    }
+                }
+            }
+            const deps = {
+                skipBackgroundTasks: true,
+                useMultiFileAuthState: async () => ({
+                    state: { creds: { registered: true }, keys: {} },
+                    saveCreds: async () => { }
+                }),
+                fetchLatestWaWebVersion: customFetchVersion,
+                makeWASocket: (cfg) => {
+                    capturedConfig = cfg
+                    return mockSocket
+                },
+                setTimeout: customScheduler || ((fn, delay) => ({ fn, delay }))
+            }
+            return {
+                deps,
+                mockSocket,
+                getCapturedConfig: () => capturedConfig
+            }
+        }
+
+        // --------------------------------------------------------------------------
+        // Test 62: Resolución dinámica de versión WA Web e inyección en makeWASocket
+        // --------------------------------------------------------------------------
+        console.log('▶️ Test 62: Resolución dinámica de versión WA Web e inyección en makeWASocket...')
+        resetReconnectState()
+        clearReconnectTimer()
+        const dynamicVersion62 = [2, 3000, 1099887766]
+        const env62 = createMockBaileysEnv(async () => ({
+            version: dynamicVersion62,
+            isLatest: true
+        }))
+
+        const sock62 = await connectToWhatsApp(env62.deps)
+        assert.ok(sock62, 'connectToWhatsApp debe retornar el socket inicializado')
+        assert.deepStrictEqual(env62.getCapturedConfig()?.version, dynamicVersion62, 'makeWASocket debe recibir la versión dinámica de WA Web')
+        assert.deepStrictEqual(getReconnectState().activeWaVersion, dynamicVersion62, 'El estado de reconexión debe registrar la versión activa')
+        global.activeSock = null
+        clearReconnectTimer()
+        resetReconnectState()
+        console.log('  ✅ Test 62 aprobado: Versión dinámica de WA Web consultada e inyectada en makeWASocket.\n')
+        passedTests++
+
+        // --------------------------------------------------------------------------
+        // Test 63: Respaldo seguro ante error, isLatest=false o formato inválido en fetchLatestWaWebVersion
+        // --------------------------------------------------------------------------
+        console.log('▶️ Test 63: Manejo seguro de errores y fallback en consulta de versión WA Web...')
+        const fallback63 = [2, 3000, 1043857760]
+
+        const resErr63 = await resolveWhatsAppVersion({
+            fetchVersionFn: async () => { throw new Error('Network unreachable') },
+            fallbackVersion: fallback63
+        })
+        assert.strictEqual(resErr63.isLatest, false)
+        assert.strictEqual(resErr63.source, 'fallback')
+        assert.deepStrictEqual(resErr63.version, fallback63, 'Debe usar versión de respaldo cuando fetch lanza error')
+
+        const resNotLatest63 = await resolveWhatsAppVersion({
+            fetchVersionFn: async () => ({ version: fallback63, isLatest: false, error: { message: 'Could not parse sw.js' } }),
+            fallbackVersion: fallback63
+        })
+        assert.strictEqual(resNotLatest63.isLatest, false)
+        assert.strictEqual(resNotLatest63.source, 'fallback')
+        assert.deepStrictEqual(resNotLatest63.version, fallback63, 'Debe usar versión de respaldo cuando isLatest es false')
+
+        const resInvalid63 = await resolveWhatsAppVersion({
+            fetchVersionFn: async () => ({ version: ['invalida'], isLatest: true }),
+            fallbackVersion: fallback63
+        })
+        assert.strictEqual(resInvalid63.isLatest, false)
+        assert.strictEqual(resInvalid63.source, 'fallback')
+        assert.deepStrictEqual(resInvalid63.version, fallback63, 'Debe descartar formatos de versión inválidos y usar respaldo')
+        assert.strictEqual(isValidWaVersion([2, 3000, 1043857760]), true)
+        assert.strictEqual(isValidWaVersion([2, '3000', 1043857760]), false)
+        console.log('  ✅ Test 63 aprobado: Errores y formatos inválidos en consulta de versión manejados con respaldo seguro.\n')
+        passedTests++
+
+        // --------------------------------------------------------------------------
+        // Test 64: Timeout seguro con AbortController en consulta de versión WA Web
+        // --------------------------------------------------------------------------
+        console.log('▶️ Test 64: Timeout seguro y cancelación con AbortController en fetchLatestWaWebVersion...')
+        let abortSignalTriggered64 = false
+        const fallback64 = [2, 3000, 1043857760]
+        const startedAt64 = Date.now()
+
+        const resTimeout64 = await resolveWhatsAppVersion({
+            timeoutMs: 60,
+            fallbackVersion: fallback64,
+            fetchVersionFn: ({ signal }) => new Promise((resolve) => {
+                if (signal) {
+                    signal.addEventListener('abort', () => {
+                        abortSignalTriggered64 = true
+                    })
+                }
+                // Promesa que nunca resuelve dentro del timeout (simula bloqueo de red)
+                setTimeout(() => resolve({ version: [2, 3000, 9999999999], isLatest: true }), 5000).unref()
+            })
+        })
+        const elapsed64 = Date.now() - startedAt64
+        assert.strictEqual(resTimeout64.isLatest, false)
+        assert.strictEqual(resTimeout64.source, 'fallback')
+        assert.deepStrictEqual(resTimeout64.version, fallback64, 'Ante timeout debe retornar la versión de respaldo')
+        assert.ok(resTimeout64.error && resTimeout64.error.includes('Timeout'), 'Debe reportar el motivo de timeout')
+        assert.strictEqual(abortSignalTriggered64, true, 'Debe abortar la consulta HTTP mediante AbortController al vencer el timeout')
+        assert.ok(elapsed64 < 1000, `El timeout debe resolverse rápidamente sin bloquear (demoró ${elapsed64}ms)`)
+        console.log('  ✅ Test 64 aprobado: Timeout de versión cancela la petición y aplica respaldo sin bloqueos.\n')
+        passedTests++
+
+        // --------------------------------------------------------------------------
+        // Test 65: Backoff progresivo de reconexión y reinicio al abrir conexión
+        // --------------------------------------------------------------------------
+        console.log('▶️ Test 65: Backoff progresivo evita reintentos cada 5s y se reinicia al conectar...')
+        assert.strictEqual(getReconnectDelayMs(1), 5000)
+        assert.strictEqual(getReconnectDelayMs(2), 15000)
+        assert.strictEqual(getReconnectDelayMs(3), 30000)
+        assert.strictEqual(getReconnectDelayMs(4), 60000)
+        assert.strictEqual(getReconnectDelayMs(5), 120000)
+        assert.strictEqual(getReconnectDelayMs(6), 300000)
+        assert.strictEqual(getReconnectDelayMs(20), 300000, 'El backoff debe tener tope máximo de 300s (5 min)')
+
+        resetReconnectState()
+        clearReconnectTimer()
+        const scheduledDelays65 = []
+        const env65 = createMockBaileysEnv(
+            async () => ({ version: [2, 3000, 1055000000], isLatest: true }),
+            (fn, delay) => {
+                scheduledDelays65.push(delay)
+                return { fn, delay }
+            }
+        )
+
+        await connectToWhatsApp(env65.deps)
+        // Simular 3 caídas transitorias consecutivas (428 connectionClosed)
+        await env65.mockSocket.ev.emit('connection.update', {
+            connection: 'close',
+            lastDisconnect: { error: { output: { statusCode: 428 }, message: 'Connection Closed' } }
+        })
+        await env65.mockSocket.ev.emit('connection.update', {
+            connection: 'close',
+            lastDisconnect: { error: { output: { statusCode: 428 }, message: 'Connection Closed' } }
+        })
+        await env65.mockSocket.ev.emit('connection.update', {
+            connection: 'close',
+            lastDisconnect: { error: { output: { statusCode: 428 }, message: 'Connection Closed' } }
+        })
+        assert.deepStrictEqual(scheduledDelays65, [5000, 15000, 30000], 'Los reintentos deben crecer progresivamente (5s, 15s, 30s)')
+        assert.strictEqual(getReconnectState().consecutiveReconnectAttempts, 3)
+
+        // Simular reconexión exitosa -> los contadores deben reiniciarse a 0
+        await env65.mockSocket.ev.emit('connection.update', { connection: 'open' })
+        assert.strictEqual(getReconnectState().consecutiveReconnectAttempts, 0, 'Al abrir conexión el contador debe reiniciarse a 0')
+        assert.strictEqual(getReconnectState().consecutive405Attempts, 0)
+        global.activeSock = null
+        clearReconnectTimer()
+        resetReconnectState()
+        console.log('  ✅ Test 65 aprobado: Backoff progresivo y reinicio de contadores verificados.\n')
+        passedTests++
+
+        // --------------------------------------------------------------------------
+        // Test 66: Detención de reintentos ante errores 405 persistentes y respeto a 401/403
+        // --------------------------------------------------------------------------
+        console.log('▶️ Test 66: Errores 405 persistentes detienen bucle tras límite; 401/403 no reintentan...')
+        resetReconnectState()
+        clearReconnectTimer()
+        const scheduledDelays66 = []
+        const env66 = createMockBaileysEnv(
+            async () => ({ version: [2, 3000, 1055000001], isLatest: true }),
+            (fn, delay) => {
+                scheduledDelays66.push(delay)
+                return { fn, delay }
+            }
+        )
+
+        await connectToWhatsApp(env66.deps)
+
+        // Emitir MAX_CONSECUTIVE_405_ATTEMPTS (5) errores 405 consecutivos
+        for (let i = 0; i < MAX_CONSECUTIVE_405_ATTEMPTS; i++) {
+            await env66.mockSocket.ev.emit('connection.update', {
+                connection: 'close',
+                lastDisconnect: { error: { output: { statusCode: 405 }, message: 'Connection Failure' } }
+            })
+        }
+
+        // Los primeros 4 deben programar backoff progresivo; el 5to debe detener los reintentos
+        assert.deepStrictEqual(scheduledDelays66, [5000, 15000, 30000, 60000], 'Debe aplicar backoff y detenerse en el 5to error 405 consecutivo')
+        assert.strictEqual(getReconnectTimeout(), null, 'No debe quedar temporizador pendiente al alcanzar el límite de errores 405')
+        assert.strictEqual(getReconnectState().consecutive405Attempts, MAX_CONSECUTIVE_405_ATTEMPTS)
+
+        // Verificar que loggedOut (401) y forbidden (403) no programan reintentos
+        resetReconnectState()
+        const res401 = scheduleReconnect(401, 'Logged Out', env66.deps)
+        assert.strictEqual(res401.scheduled, false)
+        assert.strictEqual(res401.reason, 'logged_out')
+
+        const res403 = scheduleReconnect(403, 'Forbidden', env66.deps)
+        assert.strictEqual(res403.scheduled, false)
+        assert.strictEqual(res403.reason, 'forbidden')
+
+        global.activeSock = null
+        clearReconnectTimer()
+        resetReconnectState()
+        console.log('  ✅ Test 66 aprobado: Bucle de 405 detenido tras límite y 401/403 bloqueados sin reintentos.\n')
+        passedTests++
+
         // --------------------------------------------------------------------------
         // Resumen
         // --------------------------------------------------------------------------
         console.log('==============================================================================')
-        console.log(`🎉 BATERÍA COMPLETA: ${passedTests} de 61 pruebas aprobadas exitosamente.`)
+        console.log(`🎉 BATERÍA COMPLETA: ${passedTests} de 66 pruebas aprobadas exitosamente.`)
         console.log('🛡️ Aislamiento verificado: sessions.db y uploads/ reales no sufrieron modificaciones.')
         console.log('==============================================================================\n')
     } finally {

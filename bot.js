@@ -29,7 +29,9 @@ const {
     getKeyAuthor,
     proto,
     generateWAMessageFromContent,
-    generateMessageID
+    generateMessageID,
+    fetchLatestWaWebVersion,
+    DEFAULT_CONNECTION_CONFIG
 } = require('@whiskeysockets/baileys')
 
 const {
@@ -1845,63 +1847,228 @@ async function handleFloodReportFlow(sock, sender, msg, customDependencies = nul
     return false
 }
 
-// Control de reconexión y concurrencia
+// Control de versión de protocolo WA Web, reconexión progresiva y concurrencia
+const WA_VERSION_FETCH_TIMEOUT_MS = 8000
+const RECONNECT_BACKOFF_DELAYS_MS = [5000, 15000, 30000, 60000, 120000, 300000]
+const MAX_CONSECUTIVE_405_ATTEMPTS = 5
+
 let isConnecting = false
 let reconnectTimeout = null
+let consecutiveReconnectAttempts = 0
+let consecutive405Attempts = 0
+let activeWaVersion = null
+
+function isValidWaVersion(version) {
+    return (
+        Array.isArray(version) &&
+        version.length === 3 &&
+        version.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0)
+    )
+}
+
+function getReconnectDelayMs(attempts) {
+    const idx = Math.min(Math.max((attempts || 1) - 1, 0), RECONNECT_BACKOFF_DELAYS_MS.length - 1)
+    return RECONNECT_BACKOFF_DELAYS_MS[idx]
+}
+
+function clearReconnectTimer() {
+    if (reconnectTimeout) {
+        clearTimeout(reconnectTimeout)
+        reconnectTimeout = null
+    }
+}
+
+function resetReconnectState() {
+    consecutiveReconnectAttempts = 0
+    consecutive405Attempts = 0
+}
+
+async function resolveWhatsAppVersion(options = {}) {
+    const fetchVersionFn = options.fetchVersionFn || fetchLatestWaWebVersion
+    const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+        ? options.timeoutMs
+        : WA_VERSION_FETCH_TIMEOUT_MS
+    const fallbackVersion = isValidWaVersion(options.fallbackVersion)
+        ? options.fallbackVersion
+        : (isValidWaVersion(DEFAULT_CONNECTION_CONFIG?.version) ? DEFAULT_CONNECTION_CONFIG.version : undefined)
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    let timer = null
+
+    try {
+        const fetchPromise = Promise.resolve().then(() =>
+            fetchVersionFn(controller ? { signal: controller.signal } : {})
+        )
+        const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                if (controller) {
+                    try { controller.abort() } catch (_) { }
+                }
+                reject(new Error(`Timeout de ${timeoutMs} ms al consultar la versión de WhatsApp Web`))
+            }, timeoutMs)
+        })
+
+        // Evitar unhandled rejection si fetchPromise rechaza tras vencer el timeout
+        fetchPromise.catch(() => { })
+
+        const result = await Promise.race([fetchPromise, timeoutPromise])
+
+        if (result?.isLatest === true && isValidWaVersion(result.version)) {
+            console.log(`ℹ️ Versión de WhatsApp Web obtenida dinámicamente: ${result.version.join('.')} (fuente: wa-web)`)
+            return {
+                version: result.version,
+                isLatest: true,
+                source: 'wa-web',
+                error: null
+            }
+        }
+
+        const reason = result?.error?.message || (result?.isLatest === false ? 'respuesta no actualizada (isLatest=false)' : 'formato de versión inválido')
+        console.warn(`⚠️ No se pudo obtener la versión más reciente de WhatsApp Web (${reason}). Usando versión de respaldo: ${fallbackVersion ? fallbackVersion.join('.') : 'predeterminada de Baileys'}`)
+        return {
+            version: fallbackVersion,
+            isLatest: false,
+            source: 'fallback',
+            error: reason
+        }
+    } catch (err) {
+        const reason = err?.message || String(err || 'Error desconocido')
+        console.warn(`⚠️ Error al consultar versión de WhatsApp Web (${reason}). Usando versión de respaldo: ${fallbackVersion ? fallbackVersion.join('.') : 'predeterminada de Baileys'}`)
+        return {
+            version: fallbackVersion,
+            isLatest: false,
+            source: 'fallback',
+            error: reason
+        }
+    } finally {
+        if (timer) clearTimeout(timer)
+    }
+}
+
+function scheduleReconnect(statusCode, errorReason, customDependencies = null) {
+    const numericStatusCode = Number(statusCode)
+    const versionLabel = Array.isArray(activeWaVersion) ? activeWaVersion.join('.') : 'desconocida'
+
+    if (numericStatusCode === DisconnectReason.loggedOut) {
+        clearReconnectTimer()
+        console.log('⚠️ La sesión fue cerrada por WhatsApp (loggedOut / 401). Requiere re-vinculación manual.')
+        console.log('ℹ️ No se eliminan credenciales locales automáticamente.')
+        return { scheduled: false, reason: 'logged_out', delayMs: null }
+    }
+
+    if (numericStatusCode === DisconnectReason.forbidden) {
+        clearReconnectTimer()
+        console.error(`🛑 Acceso rechazado por WhatsApp (Código: 403, protocolo: ${versionLabel}). Se detienen los reintentos automáticos.`)
+        console.log('ℹ️ No se eliminan credenciales locales automáticamente.')
+        return { scheduled: false, reason: 'forbidden', delayMs: null }
+    }
+
+    consecutiveReconnectAttempts++
+
+    if (numericStatusCode === 405) {
+        consecutive405Attempts++
+        if (consecutive405Attempts >= MAX_CONSECUTIVE_405_ATTEMPTS) {
+            clearReconnectTimer()
+            console.error(`🛑 Se alcanzó el límite de ${MAX_CONSECUTIVE_405_ATTEMPTS} errores 405 consecutivos (protocolo: ${versionLabel}, motivo: ${errorReason}). Se detienen los reintentos automáticos para evitar bucles de conexión.`)
+            console.error('ℹ️ Revisá la conectividad a web.whatsapp.com o la compatibilidad de WhatsApp Web antes de reiniciar el servicio.')
+            return { scheduled: false, reason: 'persistent_405', delayMs: null }
+        }
+    } else {
+        consecutive405Attempts = 0
+    }
+
+    const delayMs = getReconnectDelayMs(consecutiveReconnectAttempts)
+    const delaySec = Math.round(delayMs / 1000)
+
+    console.log(
+        `🔄 Reintento #${consecutiveReconnectAttempts} programado en ${delaySec}s ` +
+        `(código: ${statusCode}, protocolo: ${versionLabel}` +
+        `${numericStatusCode === 405 ? `, 405 consecutivos: ${consecutive405Attempts}/${MAX_CONSECUTIVE_405_ATTEMPTS}` : ''})...`
+    )
+
+    clearReconnectTimer()
+    const scheduleTimerFn = customDependencies?.setTimeout || setTimeout
+    reconnectTimeout = scheduleTimerFn(() => {
+        reconnectTimeout = null
+        connectToWhatsApp(customDependencies).catch(err => console.error('Error en reconexión:', err.message))
+    }, delayMs)
+
+    return { scheduled: true, reason: 'backoff', delayMs, attempt: consecutiveReconnectAttempts }
+}
 
 // Conexión principal con Baileys
-async function connectToWhatsApp() {
+async function connectToWhatsApp(customDependencies = null) {
     if (isConnecting) {
         console.log('⚠️ Conexión en curso. Intento simultáneo ignorado.')
         return global.activeSock
     }
     isConnecting = true
 
-    if (reconnectTimeout) {
-        clearTimeout(reconnectTimeout)
-        reconnectTimeout = null
-    }
+    clearReconnectTimer()
 
     // Cierre limpio de socket previo para evitar acumulación de conexiones
     if (global.activeSock) {
-        try {
-            global.activeSock.ws?.close()
-            global.activeSock.end?.(new Error('SOCKET_RECONNECT'))
-        } catch (_) { }
+        const previousSock = global.activeSock
         global.activeSock = null
+        try {
+            previousSock.ws?.close()
+            previousSock.end?.(new Error('SOCKET_RECONNECT'))
+        } catch (_) { }
     }
 
     try {
         console.log('🔄 Iniciando FloodBot con Baileys...')
 
-        // Mantenimiento de arranque: purga silenciosa de sesiones expiradas y archivos huérfanos
-        cleanupExpiredSessionsAndFiles()
+        if (!customDependencies?.skipBackgroundTasks) {
+            // Mantenimiento de arranque: purga silenciosa de sesiones expiradas y archivos huérfanos
+            cleanupExpiredSessionsAndFiles()
 
-        // Sincronizar reportes pendientes que hayan quedado de sesiones anteriores
-        triggerSyncPendingReports().catch(e => addLog('error', `Error al sincronizar reportes pendientes en arranque: ${e.message}`))
+            // Sincronizar reportes pendientes que hayan quedado de sesiones anteriores
+            triggerSyncPendingReports().catch(e => addLog('error', `Error al sincronizar reportes pendientes en arranque: ${e.message}`))
 
-        // Programar limpieza periódica cada 1 minuto en segundo plano (revisa sesiones con >15 min de inactividad)
-        if (!global.cleanupInterval) {
-            global.cleanupInterval = setInterval(() => {
-                cleanupExpiredSessionsAndFiles().catch(e => addLog('error', `Error en intervalo de limpieza: ${e.message}`))
-            }, 60 * 1000)
+            // Programar limpieza periódica cada 1 minuto en segundo plano (revisa sesiones con >15 min de inactividad)
+            if (!global.cleanupInterval) {
+                global.cleanupInterval = setInterval(() => {
+                    cleanupExpiredSessionsAndFiles().catch(e => addLog('error', `Error en intervalo de limpieza: ${e.message}`))
+                }, 60 * 1000)
+            }
+
+            // Programar reintento periódico de reportes pendientes cada 30 segundos
+            if (!global.syncInterval) {
+                global.syncInterval = setInterval(() => {
+                    triggerSyncPendingReports().catch(e => addLog('error', `Error en intervalo de sincronización: ${e.message}`))
+                }, 30 * 1000)
+            }
         }
 
-        // Programar reintento periódico de reportes pendientes cada 30 segundos
-        if (!global.syncInterval) {
-            global.syncInterval = setInterval(() => {
-                triggerSyncPendingReports().catch(e => addLog('error', `Error en intervalo de sincronización: ${e.message}`))
-            }, 30 * 1000)
-        }
+        const useAuthStateFn = customDependencies?.useMultiFileAuthState || useMultiFileAuthState
+        const { state, saveCreds } = await useAuthStateFn(AUTH_DIR)
 
-        const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
+        const versionInfo = await resolveWhatsAppVersion({
+            fetchVersionFn: customDependencies?.fetchLatestWaWebVersion,
+            timeoutMs: customDependencies?.versionTimeoutMs,
+            fallbackVersion: customDependencies?.fallbackVersion
+        })
+        activeWaVersion = versionInfo.version || null
 
-        const sock = makeWASocket({
+        const socketConfig = {
             auth: state,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
             logger: pino({ level: 'silent' })
-        })
+        }
+        if (versionInfo.version) {
+            socketConfig.version = versionInfo.version
+        }
+
+        console.log(
+            `ℹ️ Inicializando socket de WhatsApp ` +
+            `(protocolo: ${versionInfo.version ? versionInfo.version.join('.') : 'predeterminado'}, ` +
+            `origen: ${versionInfo.source}, intento: #${consecutiveReconnectAttempts + 1})`
+        )
+
+        const makeSocketFn = customDependencies?.makeWASocket || makeWASocket
+        const sock = makeSocketFn(socketConfig)
 
         // Asignar el socket activo a la cola de salida y referencia global
         defaultQueue.setSocket(sock)
@@ -1937,46 +2104,36 @@ async function connectToWhatsApp() {
 
         // Eventos de estado de conexión
         sock.ev.on('connection.update', async (update) => {
+            if (sock !== global.activeSock) return
             const { connection, lastDisconnect } = update
 
             if (connection === 'close') {
                 isConnecting = false
                 defaultQueue.pause()
 
-                const statusCode = (lastDisconnect?.error instanceof Boom)
-                    ? lastDisconnect.error.output?.statusCode
-                    : lastDisconnect?.error?.statusCode || 'unknown'
+                const statusCode = lastDisconnect?.error?.output?.statusCode
+                    ?? lastDisconnect?.error?.statusCode
+                    ?? 'unknown'
                 const errorReason = lastDisconnect?.error?.message || String(lastDisconnect?.error || 'Sin detalle')
+                const versionLabel = Array.isArray(activeWaVersion) ? activeWaVersion.join('.') : 'desconocida'
 
-                const shouldReconnect = statusCode !== DisconnectReason.loggedOut
-
-                console.log(`⚠️ Conexión cerrada (Código: ${statusCode}, Motivo: ${errorReason})`)
-
-                if (shouldReconnect) {
-                    console.log('🔄 Reconectando en 5 segundos...')
-                    if (reconnectTimeout) clearTimeout(reconnectTimeout)
-                    reconnectTimeout = setTimeout(() => {
-                        connectToWhatsApp().catch(err => console.error('Error en reconexión:', err.message))
-                    }, 5000)
-                } else {
-                    console.log('⚠️ La sesión fue cerrada por WhatsApp (loggedOut). Requiere re-vinculación manual.')
-                    console.log('ℹ️ No se eliminan credenciales locales automáticamente.')
-                }
+                console.log(`⚠️ Conexión cerrada (Código: ${statusCode}, Motivo: ${errorReason}, Protocolo: ${versionLabel})`)
+                scheduleReconnect(statusCode, errorReason, customDependencies)
             } else if (connection === 'connecting') {
                 console.log('⏳ Conectando con los servidores de WhatsApp...')
             } else if (connection === 'open') {
                 isConnecting = false
-                if (reconnectTimeout) {
-                    clearTimeout(reconnectTimeout)
-                    reconnectTimeout = null
-                }
+                clearReconnectTimer()
+                resetReconnectState()
                 defaultQueue.setSocket(sock)
                 defaultQueue.resume()
 
                 const botNumber = sock.user?.id?.split(':')[0] || sock.user?.id?.split('@')[0] || 'Desconocido'
+                const versionLabel = Array.isArray(activeWaVersion) ? activeWaVersion.join('.') : 'predeterminado'
                 console.log('\n======================================================')
                 console.log(`✅ WHATSAPP CONECTADO EXITOSAMENTE`)
                 console.log(`📞 Número de Bot: +${botNumber}`)
+                console.log(`📦 Protocolo WA Web activo: ${versionLabel}`)
                 if (isSupabaseConfigured()) {
                     console.log(`☁️ Supabase Cloud Storage & DB: HABILITADO`)
                 } else {
@@ -2031,10 +2188,7 @@ async function connectToWhatsApp() {
     } catch (err) {
         isConnecting = false
         console.error('Error al inicializar conexión con WhatsApp:', err.message)
-        if (reconnectTimeout) clearTimeout(reconnectTimeout)
-        reconnectTimeout = setTimeout(() => {
-            connectToWhatsApp().catch(e => console.error('Error en reintento programado:', e.message))
-        }, 5000)
+        scheduleReconnect('init_error', err.message, customDependencies)
         return null
     } finally {
         isConnecting = false
@@ -2124,6 +2278,20 @@ if (process.env.NODE_ENV === 'test') {
         EXPERIMENTAL_BUTTONS_ENABLED: false,
         sendContinueOrCancelButtons: null,
         connectToWhatsApp,
+        resolveWhatsAppVersion,
+        isValidWaVersion,
+        getReconnectDelayMs,
+        scheduleReconnect,
+        resetReconnectState,
+        clearReconnectTimer,
+        WA_VERSION_FETCH_TIMEOUT_MS,
+        RECONNECT_BACKOFF_DELAYS_MS,
+        MAX_CONSECUTIVE_405_ATTEMPTS,
+        getReconnectState: () => ({
+            consecutiveReconnectAttempts,
+            consecutive405Attempts,
+            activeWaVersion
+        }),
         getIsConnecting: () => isConnecting,
         setIsConnecting: (val) => { isConnecting = val },
         getReconnectTimeout: () => reconnectTimeout
